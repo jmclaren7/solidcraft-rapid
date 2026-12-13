@@ -286,11 +286,29 @@ jobs:
           clean = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", raw)
           lines = clean.splitlines()
 
-          pattern = re.compile(r"(FAIL\s|panicked at|error(\[[^\]]+\])?:|failures:|failed:|Diff in |Running: cargo xtask|exited with|Step `|--- STDERR:|--- STDOUT:)", re.IGNORECASE)
-          highlights = [line for line in lines if pattern.search(line)]
-          if len(highlights) > 120:
-              highlights = highlights[-120:]
-          tail = lines[-180:]
+          pass_line = re.compile(r"^\s*PASS\s+\[")
+          match_line = re.compile(
+              r"(^\s*FAIL\s+\[|\bpanicked at\b|^\s*error(\[[^\]]+\])?:(?!:)|\berror:\s|\bfailures:\s*$|^\s*-->\s|^Diff in |^fast: |\bexited with\b|^Running: cargo xtask)"
+          )
+          selected = set()
+          for idx, line in enumerate(lines):
+              if pass_line.search(line):
+                  continue
+              if match_line.search(line):
+                  for j in range(max(0, idx - 2), min(len(lines), idx + 8)):
+                      if not pass_line.search(lines[j]):
+                          selected.add(j)
+
+          highlights = []
+          prev = None
+          for idx in sorted(selected):
+              if prev is not None and idx > prev + 1:
+                  highlights.append("---")
+              highlights.append(lines[idx])
+              prev = idx
+          if len(highlights) > 450:
+              highlights = highlights[:225] + ["... (middle truncated) ..."] + highlights[-225:]
+          tail = [l for l in lines[-220:] if not pass_line.search(l)]
 
           run_url = f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
           sha = os.environ["GITHUB_SHA"][:10]
@@ -301,8 +319,8 @@ jobs:
               "",
           ]
           if highlights:
-              parts.extend(["<details open><summary>Key failure/error lines</summary>", "", "```", *highlights, "```", "</details>", ""])
-          parts.extend(["<details><summary>Last 180 log lines</summary>", "", "```", *tail, "```", "</details>"])
+              parts.extend(["<details open><summary>Key failure/error lines with context</summary>", "", "```", *highlights, "```", "</details>", ""])
+          parts.extend(["<details><summary>Last non-PASS log lines</summary>", "", "```", *tail, "```", "</details>"])
           body = "\n".join(parts)
           if len(body) > 58000:
               body = body[:58000] + "\n```\n</details>\n_(truncated)_"
