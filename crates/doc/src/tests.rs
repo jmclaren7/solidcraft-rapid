@@ -5273,6 +5273,7 @@ fn a_spline_end_a_hair_past_the_axis_revolves_as_one_named_face() {
                     join_profile_curves: true,
                     to: None,
                     to_ref: None,
+                    flip: false,
                 },
                 None,
             )

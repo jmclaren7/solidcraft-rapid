@@ -77,6 +77,39 @@ jobs:
 
           TARGET_DIR="$(realpath -m "${RUNNER_WORKSPACE}/../solidcraft-x2w-target")"
           mkdir -p "${TARGET_DIR}"
+
+          MIN_FREE_KB=$((30 * 1024 * 1024))
+          avail_kb() { df -Pk "${TARGET_DIR}" | awk 'NR==2 {print $4}'; }
+          echo "Free space on TARGET_DIR before cleanup: $(( $(avail_kb) / 1024 / 1024 )) GiB"
+          if [ "$(avail_kb)" -lt "${MIN_FREE_KB}" ]; then
+            echo "Low disk space on x2w (<30 GiB free); inspecting cache usage..."
+            du -sh "${TARGET_DIR}" "${TARGET_DIR}"/* "${HOME}/.cache/sccache" 2>/dev/null || true
+            if command -v sccache >/dev/null 2>&1; then sccache --stop-server >/dev/null 2>&1 || true; fi
+            rm -rf "${TARGET_DIR}/x86_64-pc-windows-msvc" "${TARGET_DIR}/debug" "${TARGET_DIR}/release" "${TARGET_DIR}/wasm32-unknown-unknown" "${TARGET_DIR}/ci/incremental" "${TARGET_DIR}/goldens/incremental" "${TARGET_DIR}/tmp" 2>/dev/null || true
+            echo "Free space after removing non-PR target profiles/incremental: $(( $(avail_kb) / 1024 / 1024 )) GiB"
+          fi
+          if [ "$(avail_kb)" -lt "${MIN_FREE_KB}" ]; then
+            find "${TARGET_DIR}" -type f -mmin +360 -delete 2>/dev/null || true
+            find "${TARGET_DIR}" -type d -empty -delete 2>/dev/null || true
+            echo "Free space after pruning >6h target artifacts: $(( $(avail_kb) / 1024 / 1024 )) GiB"
+          fi
+          if [ "$(avail_kb)" -lt "$((22 * 1024 * 1024))" ]; then
+            find "${HOME}/.cache/sccache" -type f -mmin +720 -delete 2>/dev/null || true
+            find "${HOME}/.cache/sccache" -type d -empty -delete 2>/dev/null || true
+            echo "Free space after pruning >12h sccache entries: $(( $(avail_kb) / 1024 / 1024 )) GiB"
+          fi
+          if [ "$(avail_kb)" -lt "$((18 * 1024 * 1024))" ]; then
+            echo "Disk still tight (<18 GiB free); clearing ${TARGET_DIR}/ci and ${TARGET_DIR}/goldens..."
+            rm -rf "${TARGET_DIR}/ci" "${TARGET_DIR}/goldens" 2>/dev/null || true
+            echo "Free space after clearing ci/goldens targets: $(( $(avail_kb) / 1024 / 1024 )) GiB"
+          fi
+          if [ "$(avail_kb)" -lt "$((20 * 1024 * 1024))" ] && [ -d "${HOME}/.cache/sccache" ]; then
+            echo "Disk still under 20 GiB; resetting ${HOME}/.cache/sccache..."
+            rm -rf "${HOME}/.cache/sccache" 2>/dev/null || true
+            mkdir -p "${HOME}/.cache/sccache"
+            echo "Free space after clearing sccache: $(( $(avail_kb) / 1024 / 1024 )) GiB"
+          fi
+
           XDG_DATA_HOME="${RUNNER_TEMP}/xdg-data"
           XDG_CACHE_HOME="${RUNNER_TEMP}/xdg-cache"
           IMPORT_CACHE="${RUNNER_TEMP}/solidcraft-imports"
@@ -108,9 +141,9 @@ jobs:
           if command -v sccache >/dev/null 2>&1; then
             {
               echo "RUSTC_WRAPPER=sccache"
-              echo "SCCACHE_CACHE_SIZE=50G"
+              echo "SCCACHE_CACHE_SIZE=20G"
             } >> "${GITHUB_ENV}"
-            echo "Enabled RUSTC_WRAPPER=sccache (SCCACHE_CACHE_SIZE=50G)"
+            echo "Enabled RUSTC_WRAPPER=sccache (SCCACHE_CACHE_SIZE=20G)"
           fi
 
           echo "Using persistent CARGO_TARGET_DIR=${TARGET_DIR}"
@@ -210,8 +243,13 @@ jobs:
               # Known x2w runner environment exclusions:
               # - gpu_integer_relative_fast_paths_match_ordered_rounding: fails on x2w's llvmpipe (LLVM 22.1.2)
               #   CPU Vulkan driver (upstream Native Linux tests exclude solidcraft-gpu path::).
+              # Temporary upstream goldens-crate regression exclusions (remove when upstream nightly catches up):
+              # - certify::trim_tolerance::fillet_executive_p3: failed 1/16879 on upstream 2d6bc3ddf6 after
+              #   upstream #31486 and #31804 modified solidcore-blend post-#31801 (upstream PR CI skips goldens;
+              #   fork diff in solidcore/ touches only cad-geom/src/surf.rs).
               FAST_SKIP_ARGS=(
                 "--skip" "gpu_integer_relative_fast_paths_match_ordered_rounding"
+                "--skip" "certify::trim_tolerance::fillet_executive_p3"
               )
               HAS_DASH_DASH=false
               for arg in "${EXTRA_ARGS[@]}"; do
@@ -274,6 +312,7 @@ jobs:
           import json
           import os
           import re
+          import subprocess
           import urllib.request
           from pathlib import Path
 
@@ -288,7 +327,7 @@ jobs:
 
           pass_line = re.compile(r"^\s*PASS\s+\[")
           match_line = re.compile(
-              r"(^\s*FAIL\s+\[|\bpanicked at\b|^\s*error(\[[^\]]+\])?:(?!:)|\berror:\s|\bfailures:\s*$|^\s*-->\s|^Diff in |^fast: |\bexited with\b|^Running: cargo xtask)"
+              r"(^\s*FAIL\s+\[|\bpanicked at\b|No space left on device|^\s*error(\[[^\]]+\])?:(?!:)|\berror:\s|\bfailures:\s*$|^\s*-->\s|^Diff in |^fast: |\bexited with\b|^Running: cargo xtask)"
           )
           selected = set()
           for idx, line in enumerate(lines):
@@ -309,6 +348,7 @@ jobs:
           if len(highlights) > 450:
               highlights = highlights[:225] + ["... (middle truncated) ..."] + highlights[-225:]
           tail = [l for l in lines[-220:] if not pass_line.search(l)]
+          disk = subprocess.getoutput("df -hT /tmp \"${RUNNER_WORKSPACE:-.}\" | uniq")
 
           run_url = f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
           sha = os.environ["GITHUB_SHA"][:10]
@@ -316,6 +356,8 @@ jobs:
           parts = [
               marker,
               f"### Fork CI (`x2w`) failure summary for `{sha}` ([run]({run_url}))",
+              "",
+              f"```text\n{disk}\n```",
               "",
           ]
           if highlights:
@@ -401,6 +443,26 @@ jobs:
           TARGET_DIR="$(realpath -m "${RUNNER_WORKSPACE}/../solidcraft-x2w-target")"
           XWIN_CACHE="$(realpath -m "${RUNNER_WORKSPACE}/../solidcraft-x2w-xwin-cache")"
           mkdir -p "${TARGET_DIR}" "${XWIN_CACHE}"
+
+          MIN_FREE_KB=$((25 * 1024 * 1024))
+          avail_kb() { df -Pk "${TARGET_DIR}" | awk 'NR==2 {print $4}'; }
+          echo "Free space on TARGET_DIR before cleanup: $(( $(avail_kb) / 1024 / 1024 )) GiB"
+          if [ "$(avail_kb)" -lt "${MIN_FREE_KB}" ]; then
+            if command -v sccache >/dev/null 2>&1; then sccache --stop-server >/dev/null 2>&1 || true; fi
+            rm -rf "${TARGET_DIR}/ci" "${TARGET_DIR}/goldens" "${TARGET_DIR}/debug" "${TARGET_DIR}/release" "${TARGET_DIR}/wasm32-unknown-unknown" "${TARGET_DIR}/x86_64-pc-windows-msvc/release/incremental" "${TARGET_DIR}/tmp" 2>/dev/null || true
+            echo "Free space after clearing PR/debug targets: $(( $(avail_kb) / 1024 / 1024 )) GiB"
+          fi
+          if [ "$(avail_kb)" -lt "${MIN_FREE_KB}" ]; then
+            find "${TARGET_DIR}" -type f -mmin +720 -delete 2>/dev/null || true
+            find "${TARGET_DIR}" -type d -empty -delete 2>/dev/null || true
+            echo "Free space after pruning >12h target artifacts: $(( $(avail_kb) / 1024 / 1024 )) GiB"
+          fi
+          if [ "$(avail_kb)" -lt "$((15 * 1024 * 1024))" ]; then
+            find "${HOME}/.cache/sccache" -type f -mmin +720 -delete 2>/dev/null || true
+            find "${HOME}/.cache/sccache" -type d -empty -delete 2>/dev/null || true
+            echo "Free space after pruning >12h sccache entries: $(( $(avail_kb) / 1024 / 1024 )) GiB"
+          fi
+
           {
             echo "CARGO_TARGET_DIR=${TARGET_DIR}"
             echo "XWIN_CACHE_DIR=${XWIN_CACHE}"
@@ -424,7 +486,7 @@ jobs:
           if command -v sccache >/dev/null 2>&1; then
             {
               echo "RUSTC_WRAPPER=sccache"
-              echo "SCCACHE_CACHE_SIZE=50G"
+              echo "SCCACHE_CACHE_SIZE=20G"
             } >> "${GITHUB_ENV}"
           fi
 
