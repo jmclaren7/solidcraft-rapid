@@ -50,6 +50,9 @@ jobs:
       (github.event_name == 'workflow_dispatch' && (inputs.mode || 'fast') != 'release')
     runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 90
+    permissions:
+      contents: read
+      pull-requests: write
     defaults:
       run:
         shell: bash
@@ -187,8 +190,10 @@ jobs:
           CHECK_MODE: ${{ github.event.inputs.mode || 'fast' }}
           CHECK_PACKAGES: ${{ github.event.inputs.packages || '' }}
           CHECK_EXTRA_ARGS: ${{ github.event.inputs.extra_args || '' }}
+          LOG_FILE: ${{ runner.temp }}/x2w-check.log
         run: |
           set -euo pipefail
+          : > "${LOG_FILE}"
           PKG_ARGS=()
           if [ -n "${CHECK_PACKAGES// }" ]; then
             for p in ${CHECK_PACKAGES}; do
@@ -221,41 +226,114 @@ jobs:
               else
                 FAST_EXTRA+=("--" "${FAST_SKIP_ARGS[@]}")
               fi
-              echo "Running: cargo xtask fmt --check"
-              cargo xtask fmt --check
-              echo "Running: cargo xtask fast --base origin/main ${PKG_ARGS[*]} ${FAST_EXTRA[*]}"
-              cargo xtask fast --base origin/main "${PKG_ARGS[@]}" "${FAST_EXTRA[@]}"
+              echo "Running: cargo xtask fmt --check" | tee -a "${LOG_FILE}"
+              cargo xtask fmt --check 2>&1 | tee -a "${LOG_FILE}"
+              echo "Running: cargo xtask fast --base origin/main ${PKG_ARGS[*]} ${FAST_EXTRA[*]}" | tee -a "${LOG_FILE}"
+              cargo xtask fast --base origin/main "${PKG_ARGS[@]}" "${FAST_EXTRA[@]}" 2>&1 | tee -a "${LOG_FILE}"
               ;;
             ci)
-              echo "Running: cargo xtask ci --base origin/main ${EXTRA_ARGS[*]}"
-              cargo xtask ci --base origin/main "${EXTRA_ARGS[@]}"
+              echo "Running: cargo xtask ci --base origin/main ${EXTRA_ARGS[*]}" | tee -a "${LOG_FILE}"
+              cargo xtask ci --base origin/main "${EXTRA_ARGS[@]}" 2>&1 | tee -a "${LOG_FILE}"
               ;;
             check)
               if [ ${#PKG_ARGS[@]} -eq 0 ]; then
-                echo "Running: cargo check --workspace --all-targets ${EXTRA_ARGS[*]}"
-                cargo check --workspace --all-targets "${EXTRA_ARGS[@]}"
+                echo "Running: cargo check --workspace --all-targets ${EXTRA_ARGS[*]}" | tee -a "${LOG_FILE}"
+                cargo check --workspace --all-targets "${EXTRA_ARGS[@]}" 2>&1 | tee -a "${LOG_FILE}"
               else
-                echo "Running: cargo check --all-targets ${PKG_ARGS[*]} ${EXTRA_ARGS[*]}"
-                cargo check --all-targets "${PKG_ARGS[@]}" "${EXTRA_ARGS[@]}"
+                echo "Running: cargo check --all-targets ${PKG_ARGS[*]} ${EXTRA_ARGS[*]}" | tee -a "${LOG_FILE}"
+                cargo check --all-targets "${PKG_ARGS[@]}" "${EXTRA_ARGS[@]}" 2>&1 | tee -a "${LOG_FILE}"
               fi
               ;;
             test)
               if [ ${#PKG_ARGS[@]} -eq 0 ]; then
-                echo "Running: cargo xtask test ${EXTRA_ARGS[*]}"
-                cargo xtask test "${EXTRA_ARGS[@]}"
+                echo "Running: cargo xtask test ${EXTRA_ARGS[*]}" | tee -a "${LOG_FILE}"
+                cargo xtask test "${EXTRA_ARGS[@]}" 2>&1 | tee -a "${LOG_FILE}"
               elif command -v cargo-nextest >/dev/null 2>&1; then
-                echo "Running: cargo nextest run ${PKG_ARGS[*]} ${EXTRA_ARGS[*]}"
-                cargo nextest run "${PKG_ARGS[@]}" "${EXTRA_ARGS[@]}"
+                echo "Running: cargo nextest run ${PKG_ARGS[*]} ${EXTRA_ARGS[*]}" | tee -a "${LOG_FILE}"
+                cargo nextest run "${PKG_ARGS[@]}" "${EXTRA_ARGS[@]}" 2>&1 | tee -a "${LOG_FILE}"
               else
-                echo "Running: cargo test ${PKG_ARGS[*]} ${EXTRA_ARGS[*]}"
-                cargo test "${PKG_ARGS[@]}" "${EXTRA_ARGS[@]}"
+                echo "Running: cargo test ${PKG_ARGS[*]} ${EXTRA_ARGS[*]}" | tee -a "${LOG_FILE}"
+                cargo test "${PKG_ARGS[@]}" "${EXTRA_ARGS[@]}" 2>&1 | tee -a "${LOG_FILE}"
               fi
               ;;
             *)
-              echo "ERROR: Unknown mode '${CHECK_MODE}'"
+              echo "ERROR: Unknown mode '${CHECK_MODE}'" | tee -a "${LOG_FILE}"
               exit 1
               ;;
           esac
+
+      - name: Publish failure summary to PR
+        if: ${{ failure() && github.event_name == 'pull_request' }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          LOG_FILE: ${{ runner.temp }}/x2w-check.log
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import urllib.request
+          from pathlib import Path
+
+          log_path = Path(os.environ["LOG_FILE"])
+          if not log_path.is_file():
+              print("No x2w log file found; skipping comment.")
+              raise SystemExit(0)
+
+          raw = log_path.read_text(encoding="utf-8", errors="replace")
+          clean = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", raw)
+          lines = clean.splitlines()
+
+          pattern = re.compile(r"(FAIL\s|panicked at|error(\[[^\]]+\])?:|failures:|failed:|Diff in |Running: cargo xtask|exited with|Step `|--- STDERR:|--- STDOUT:)", re.IGNORECASE)
+          highlights = [line for line in lines if pattern.search(line)]
+          if len(highlights) > 120:
+              highlights = highlights[-120:]
+          tail = lines[-180:]
+
+          run_url = f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
+          sha = os.environ["GITHUB_SHA"][:10]
+          marker = "<!-- x2w-failure-summary -->"
+          parts = [
+              marker,
+              f"### Fork CI (`x2w`) failure summary for `{sha}` ([run]({run_url}))",
+              "",
+          ]
+          if highlights:
+              parts.extend(["<details open><summary>Key failure/error lines</summary>", "", "```", *highlights, "```", "</details>", ""])
+          parts.extend(["<details><summary>Last 180 log lines</summary>", "", "```", *tail, "```", "</details>"])
+          body = "\n".join(parts)
+          if len(body) > 58000:
+              body = body[:58000] + "\n```\n</details>\n_(truncated)_"
+
+          token = os.environ["GITHUB_TOKEN"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          pr = os.environ["PR_NUMBER"]
+          api_base = f"https://api.github.com/repos/{repo}"
+          headers = {
+              "Authorization": f"Bearer {token}",
+              "Accept": "application/vnd.github+json",
+              "X-GitHub-Api-Version": "2022-11-28",
+              "User-Agent": "solidcraft-rapid-ci",
+          }
+
+          def req(method: str, url: str, data: dict | None = None):
+              encoded = json.dumps(data).encode("utf-8") if data is not None else None
+              if encoded is not None:
+                  headers["Content-Type"] = "application/json"
+              r = urllib.request.Request(url, data=encoded, headers=headers, method=method)
+              with urllib.request.urlopen(r, timeout=60) as resp:
+                  text = resp.read().decode("utf-8")
+                  return json.loads(text) if text else None
+
+          comments = req("GET", f"{api_base}/issues/{pr}/comments?per_page=100") or []
+          existing = next((c for c in comments if marker in (c.get("body") or "")), None)
+          if existing:
+              req("PATCH", f"{api_base}/issues/comments/{existing['id']}", {"body": body})
+          else:
+              req("POST", f"{api_base}/issues/{pr}/comments", {"body": body})
+          PY
 
   release:
     name: Preview release (Windows x64 via x2w)
