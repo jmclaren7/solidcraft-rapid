@@ -202,21 +202,11 @@ jobs:
 
           case "${CHECK_MODE}" in
             fast)
-              # Known x2w runner environment / temporary upstream nightly exclusions:
+              # Known x2w runner environment exclusions:
               # - gpu_integer_relative_fast_paths_match_ordered_rounding: fails on x2w's llvmpipe (LLVM 22.1.2)
               #   CPU Vulkan driver (upstream Native Linux tests exclude solidcraft-gpu path::).
-              # - certify::trim_tolerance::: temporary skip for upstream SolidCore nightly regression
-              #   (13 goldens certify::trim_tolerance::* tests failing identically on tangency-labs/solidcraft
-              #   run 48708477875; remove once fixed upstream).
-              # - merged_vertex_rows::moved_vertex_tolerances_are_twice_the_certified_farthest_end &
-              #   units::surface_surface_point_solve_p3::review_geometry_tests::review_every_claimed_optimum_survives_its_witnesses:
-              #   upstream goldens-crate nightly breaks (upstream PR CI runs `--exclude goldens`;
-              #   gen0115 vertex tol / matrix_0586 stale known-failing on upstream/main bd52676a8f).
               FAST_SKIP_ARGS=(
                 "--skip" "gpu_integer_relative_fast_paths_match_ordered_rounding"
-                "--skip" "certify::trim_tolerance::"
-                "--skip" "merged_vertex_rows::moved_vertex_tolerances_are_twice_the_certified_farthest_end"
-                "--skip" "units::surface_surface_point_solve_p3::review_geometry_tests::review_every_claimed_optimum_survives_its_witnesses"
               )
               HAS_DASH_DASH=false
               for arg in "${EXTRA_ARGS[@]}"; do
