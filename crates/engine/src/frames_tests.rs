@@ -2810,17 +2810,18 @@ fn construction_picks_on_a_part_whose_move_is_pending_are_found_where_the_design
         assert!(near(corner, placed(30.0, 20.0, 10.0)), "{placing:?}: {corner:?}");
         // View helpers keep the constructs moving with the shown (pending) part.
         let view_touch = construction_planes(&s).into_iter().find(|(_, n, _)| n == "Touch").map(|(.., p)| p).unwrap();
+        let shown_pt = |x: f64, y: f64, z: f64| solidcraft_doc::apply_point(&frame, Vec3::new(x, y, z));
         let shown_dir = |x: f64, y: f64, z: f64| solidcraft_doc::apply_vector(&frame, Vec3::new(x, y, z));
         assert!(
             view_touch.normal().dot(shown_dir(0.0, 1.0, 0.0)).abs() > 1.0 - 1e-9
-                && (at(50.0, 15.0, 5.0) - view_touch.origin).dot(view_touch.normal()).abs() < 1e-6,
+                && (shown_pt(50.0, 15.0, 5.0) - view_touch.origin).dot(view_touch.normal()).abs() < 1e-6,
             "{placing:?}: {view_touch:?}"
         );
         let (_, _, vo, vd) = construction_axes(&s).into_iter().find(|(_, n, ..)| n == "Spin").unwrap();
-        let voff = at(50.0, 10.0, 0.0) - vo;
+        let voff = shown_pt(50.0, 10.0, 0.0) - vo;
         assert!(vd.dot(shown_dir(0.0, 0.0, 1.0)).abs() > 1.0 - 1e-9 && (voff - vd * voff.dot(vd)).length() < 1e-6, "{placing:?}: {vo:?} {vd:?}");
         let (.., vcorner) = construction_points(&s).into_iter().find(|(_, n, _)| n == "Corner").unwrap();
-        assert!(near(vcorner, at(30.0, 20.0, 10.0)), "{placing:?}: {vcorner:?}");
+        assert!(near(vcorner, shown_pt(30.0, 20.0, 10.0)), "{placing:?}: {vcorner:?}");
     }
 }
 
