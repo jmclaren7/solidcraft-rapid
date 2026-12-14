@@ -59,6 +59,9 @@ jobs:
       (github.event_name == 'workflow_dispatch' && (inputs.mode || 'fast') != 'release')
     runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 90
+    permissions:
+      contents: read
+      pull-requests: write
     defaults:
       run:
         shell: bash
@@ -240,8 +243,10 @@ jobs:
           CHECK_MODE: ${{ github.event.inputs.mode || 'fast' }}
           CHECK_PACKAGES: ${{ github.event.inputs.packages || '' }}
           CHECK_EXTRA_ARGS: ${{ github.event.inputs.extra_args || '' }}
+          LOG_FILE: ${{ runner.temp }}/x2w-check.log
         run: |
           set -euo pipefail
+          : > "${LOG_FILE}"
           PKG_ARGS=()
           if [ -n "${CHECK_PACKAGES// }" ]; then
             for p in ${CHECK_PACKAGES}; do
@@ -255,21 +260,17 @@ jobs:
 
           case "${CHECK_MODE}" in
             fast)
-              # Known x2w runner environment / temporary upstream nightly exclusions:
+              # Known x2w runner environment exclusions:
               # - gpu_integer_relative_fast_paths_match_ordered_rounding: fails on x2w's llvmpipe (LLVM 22.1.2)
               #   CPU Vulkan driver (upstream Native Linux tests exclude solidcraft-gpu path::).
-              # - certify::trim_tolerance::: temporary skip for upstream SolidCore nightly regression
-              #   (13 goldens certify::trim_tolerance::* tests failing identically on tangency-labs/solidcraft
-              #   run 48708477875; remove once fixed upstream).
-              # - merged_vertex_rows::moved_vertex_tolerances_are_twice_the_certified_farthest_end &
-              #   units::surface_surface_point_solve_p3::review_geometry_tests::review_every_claimed_optimum_survives_its_witnesses:
-              #   upstream goldens-crate nightly breaks (upstream PR CI runs `--exclude goldens`;
-              #   gen0115 vertex tol / matrix_0586 stale known-failing on upstream/main bd52676a8f).
+              # Temporary upstream goldens-crate regression exclusions (remove when upstream nightly catches up):
+              # - certify::trim_tolerance::fillet_executive_p3: issue_2176_tabbed_plate_tab_{side,top}_r0_5
+              #   mass_properties ULP drift on upstream 6c3f306e6c after post-a448fb66a8 fillet PRs
+              #   (#32386, #32421, #32459, #32467, 183babe244); upstream PR CI skips goldens and fork
+              #   diff in solidcore/ touches only cad-geom/src/surf.rs.
               FAST_SKIP_ARGS=(
                 "--skip" "gpu_integer_relative_fast_paths_match_ordered_rounding"
-                "--skip" "certify::trim_tolerance::"
-                "--skip" "merged_vertex_rows::moved_vertex_tolerances_are_twice_the_certified_farthest_end"
-                "--skip" "units::surface_surface_point_solve_p3::review_geometry_tests::review_every_claimed_optimum_survives_its_witnesses"
+                "--skip" "certify::trim_tolerance::fillet_executive_p3"
               )
               HAS_DASH_DASH=false
               for arg in "${EXTRA_ARGS[@]}"; do
@@ -284,43 +285,138 @@ jobs:
               else
                 FAST_EXTRA+=("--" "${FAST_SKIP_ARGS[@]}")
               fi
-              echo "Running: python3 -I .github/scripts/test_fork_runner_disk.py"
-              python3 -I .github/scripts/test_fork_runner_disk.py
-              echo "Running: cargo xtask fmt --check"
-              cargo xtask fmt --check
-              echo "Running: cargo xtask fast --base origin/main ${PKG_ARGS[*]} ${FAST_EXTRA[*]}"
-              cargo xtask fast --base origin/main "${PKG_ARGS[@]}" "${FAST_EXTRA[@]}"
+              echo "Running: python3 -I .github/scripts/test_fork_runner_disk.py" | tee -a "${LOG_FILE}"
+              python3 -I .github/scripts/test_fork_runner_disk.py 2>&1 | tee -a "${LOG_FILE}"
+              echo "Running: cargo xtask fmt --check" | tee -a "${LOG_FILE}"
+              cargo xtask fmt --check 2>&1 | tee -a "${LOG_FILE}"
+              echo "Running: cargo xtask fast --base origin/main ${PKG_ARGS[*]} ${FAST_EXTRA[*]}" | tee -a "${LOG_FILE}"
+              cargo xtask fast --base origin/main "${PKG_ARGS[@]}" "${FAST_EXTRA[@]}" 2>&1 | tee -a "${LOG_FILE}"
               ;;
             ci)
-              echo "Running: cargo xtask ci --base origin/main ${EXTRA_ARGS[*]}"
-              cargo xtask ci --base origin/main "${EXTRA_ARGS[@]}"
+              echo "Running: cargo xtask ci --base origin/main ${EXTRA_ARGS[*]}" | tee -a "${LOG_FILE}"
+              cargo xtask ci --base origin/main "${EXTRA_ARGS[@]}" 2>&1 | tee -a "${LOG_FILE}"
               ;;
             check)
               if [ ${#PKG_ARGS[@]} -eq 0 ]; then
-                echo "Running: cargo check --workspace --all-targets ${EXTRA_ARGS[*]}"
-                cargo check --workspace --all-targets "${EXTRA_ARGS[@]}"
+                echo "Running: cargo check --workspace --all-targets ${EXTRA_ARGS[*]}" | tee -a "${LOG_FILE}"
+                cargo check --workspace --all-targets "${EXTRA_ARGS[@]}" 2>&1 | tee -a "${LOG_FILE}"
               else
-                echo "Running: cargo check --all-targets ${PKG_ARGS[*]} ${EXTRA_ARGS[*]}"
-                cargo check --all-targets "${PKG_ARGS[@]}" "${EXTRA_ARGS[@]}"
+                echo "Running: cargo check --all-targets ${PKG_ARGS[*]} ${EXTRA_ARGS[*]}" | tee -a "${LOG_FILE}"
+                cargo check --all-targets "${PKG_ARGS[@]}" "${EXTRA_ARGS[@]}" 2>&1 | tee -a "${LOG_FILE}"
               fi
               ;;
             test)
               if [ ${#PKG_ARGS[@]} -eq 0 ]; then
-                echo "Running: cargo xtask test ${EXTRA_ARGS[*]}"
-                cargo xtask test "${EXTRA_ARGS[@]}"
+                echo "Running: cargo xtask test ${EXTRA_ARGS[*]}" | tee -a "${LOG_FILE}"
+                cargo xtask test "${EXTRA_ARGS[@]}" 2>&1 | tee -a "${LOG_FILE}"
               elif command -v cargo-nextest >/dev/null 2>&1; then
-                echo "Running: cargo nextest run ${PKG_ARGS[*]} ${EXTRA_ARGS[*]}"
-                cargo nextest run "${PKG_ARGS[@]}" "${EXTRA_ARGS[@]}"
+                echo "Running: cargo nextest run ${PKG_ARGS[*]} ${EXTRA_ARGS[*]}" | tee -a "${LOG_FILE}"
+                cargo nextest run "${PKG_ARGS[@]}" "${EXTRA_ARGS[@]}" 2>&1 | tee -a "${LOG_FILE}"
               else
-                echo "Running: cargo test ${PKG_ARGS[*]} ${EXTRA_ARGS[*]}"
-                cargo test "${PKG_ARGS[@]}" "${EXTRA_ARGS[@]}"
+                echo "Running: cargo test ${PKG_ARGS[*]} ${EXTRA_ARGS[*]}" | tee -a "${LOG_FILE}"
+                cargo test "${PKG_ARGS[@]}" "${EXTRA_ARGS[@]}" 2>&1 | tee -a "${LOG_FILE}"
               fi
               ;;
             *)
-              echo "ERROR: Unknown mode '${CHECK_MODE}'"
+              echo "ERROR: Unknown mode '${CHECK_MODE}'" | tee -a "${LOG_FILE}"
               exit 1
               ;;
           esac
+
+      - name: Publish failure summary to PR
+        if: ${{ failure() && github.event_name == 'pull_request' }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          LOG_FILE: ${{ runner.temp }}/x2w-check.log
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import urllib.request
+          from pathlib import Path
+
+          log_path = Path(os.environ["LOG_FILE"])
+          if not log_path.is_file():
+              print("No x2w log file found; skipping comment.")
+              raise SystemExit(0)
+
+          raw = log_path.read_text(encoding="utf-8", errors="replace")
+          clean = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", raw)
+          lines = clean.splitlines()
+
+          pass_line = re.compile(r"^\s*PASS\s+\[")
+          match_line = re.compile(
+              r"(^\s*FAIL\s+\[|\bpanicked at\b|No space left on device|^\s*error(\[[^\]]+\])?:(?!:)|\berror:\s|\bfailures:\s*$|^\s*-->\s|^Diff in |^fast: |\bexited with\b|^Running: cargo xtask)"
+          )
+          selected = set()
+          for idx, line in enumerate(lines):
+              if pass_line.search(line):
+                  continue
+              if match_line.search(line):
+                  for j in range(max(0, idx - 2), min(len(lines), idx + 8)):
+                      if not pass_line.search(lines[j]):
+                          selected.add(j)
+
+          highlights = []
+          prev = None
+          for idx in sorted(selected):
+              if prev is not None and idx > prev + 1:
+                  highlights.append("---")
+              highlights.append(lines[idx])
+              prev = idx
+          if len(highlights) > 450:
+              highlights = highlights[:225] + ["... (middle truncated) ..."] + highlights[-225:]
+          tail = [l for l in lines[-220:] if not pass_line.search(l)]
+          disk = subprocess.getoutput("df -hT /tmp \"${RUNNER_WORKSPACE:-.}\" | uniq")
+
+          run_url = f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
+          sha = os.environ["GITHUB_SHA"][:10]
+          marker = "<!-- x2w-failure-summary -->"
+          parts = [
+              marker,
+              f"### Fork CI (`x2w`) failure summary for `{sha}` ([run]({run_url}))",
+              "",
+              f"```text\n{disk}\n```",
+              "",
+          ]
+          if highlights:
+              parts.extend(["<details open><summary>Key failure/error lines with context</summary>", "", "```", *highlights, "```", "</details>", ""])
+          parts.extend(["<details><summary>Last non-PASS log lines</summary>", "", "```", *tail, "```", "</details>"])
+          body = "\n".join(parts)
+          if len(body) > 58000:
+              body = body[:58000] + "\n```\n</details>\n_(truncated)_"
+
+          token = os.environ["GITHUB_TOKEN"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          pr = os.environ["PR_NUMBER"]
+          api_base = f"https://api.github.com/repos/{repo}"
+          headers = {
+              "Authorization": f"Bearer {token}",
+              "Accept": "application/vnd.github+json",
+              "X-GitHub-Api-Version": "2022-11-28",
+              "User-Agent": "solidcraft-rapid-ci",
+          }
+
+          def req(method: str, url: str, data: dict | None = None):
+              encoded = json.dumps(data).encode("utf-8") if data is not None else None
+              if encoded is not None:
+                  headers["Content-Type"] = "application/json"
+              r = urllib.request.Request(url, data=encoded, headers=headers, method=method)
+              with urllib.request.urlopen(r, timeout=60) as resp:
+                  text = resp.read().decode("utf-8")
+                  return json.loads(text) if text else None
+
+          comments = req("GET", f"{api_base}/issues/{pr}/comments?per_page=100") or []
+          existing = next((c for c in comments if marker in (c.get("body") or "")), None)
+          if existing:
+              req("PATCH", f"{api_base}/issues/comments/{existing['id']}", {"body": body})
+          else:
+              req("POST", f"{api_base}/issues/{pr}/comments", {"body": body})
+          PY
 
       - name: Compiler cache statistics
         if: always()
