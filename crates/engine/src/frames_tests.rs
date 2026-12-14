@@ -2749,6 +2749,7 @@ fn an_isoparametric_curve_on_a_moved_and_turned_part_runs_along_the_direction_sh
 #[test]
 fn construction_picks_on_a_part_whose_move_is_pending_are_found_where_the_design_has_it() {
     use crate::view::{construction_axes, construction_planes, construction_points};
+    use solidcraft_doc::construct::ConstructGeom;
     let build = |s: &mut Session| {
         run(s, "solid.box", json!({"length": 30, "width": 20, "height": 10, "body_name": "Block"}));
         run(s, "solid.cylinder", json!({"diameter": 10, "height": 10, "base": [50, 10, 0], "operation": "new", "body_name": "Rod"}));
@@ -2767,22 +2768,59 @@ fn construction_picks_on_a_part_whose_move_is_pending_are_found_where_the_design
         // The plane halfway between the block's ends, and the block's top corner.
         run(&mut s, "construct.plane.midplane", json!({"a": {"face": at(0.0, 10.0, 5.0)}, "b": {"face": at(30.0, 10.0, 5.0)}, "name": "Half"}));
         run(&mut s, "construct.point.vertex", json!({"point": {"vertex": at(30.0, 20.0, 10.0)}, "name": "Corner"}));
-        let plane = |name: &str| construction_planes(&s).into_iter().find(|(_, n, _)| n == name).map(|(.., p)| p).unwrap();
-        let touch = plane("Touch");
+        let state = s.model.state();
+        let design_plane = |name: &str| {
+            state
+                .construct
+                .iter()
+                .find_map(|c| match &c.geom {
+                    ConstructGeom::Plane(p) if c.name == name => Some(*p),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let touch = design_plane("Touch");
         assert!(
             touch.normal().dot(turned(0.0, 1.0, 0.0)).abs() > 1.0 - 1e-9 && (placed(50.0, 15.0, 5.0) - touch.origin).dot(touch.normal()).abs() < 1e-6,
             "{placing:?}: {touch:?}"
         );
-        let half = plane("Half");
+        let half = design_plane("Half");
         assert!(
             half.normal().dot(turned(1.0, 0.0, 0.0)).abs() > 1.0 - 1e-9 && (placed(15.0, 0.0, 0.0) - half.origin).dot(half.normal()).abs() < 1e-6,
             "{placing:?}: {half:?}"
         );
-        let (_, _, o, d) = construction_axes(&s).into_iter().find(|(_, n, ..)| n == "Spin").unwrap();
+        let (o, d) = state
+            .construct
+            .iter()
+            .find_map(|c| match c.geom {
+                ConstructGeom::Axis { origin, dir } if c.name == "Spin" => Some((origin, dir)),
+                _ => None,
+            })
+            .unwrap();
         let off = placed(50.0, 10.0, 0.0) - o;
         assert!(d.dot(turned(0.0, 0.0, 1.0)).abs() > 1.0 - 1e-9 && (off - d * off.dot(d)).length() < 1e-6, "{placing:?}: {o:?} {d:?}");
-        let (.., corner) = construction_points(&s).into_iter().find(|(_, n, _)| n == "Corner").unwrap();
+        let corner = state
+            .construct
+            .iter()
+            .find_map(|c| match c.geom {
+                ConstructGeom::Point(p) if c.name == "Corner" => Some(p),
+                _ => None,
+            })
+            .unwrap();
         assert!(near(corner, placed(30.0, 20.0, 10.0)), "{placing:?}: {corner:?}");
+        // View helpers keep the constructs moving with the shown (pending) part.
+        let view_touch = construction_planes(&s).into_iter().find(|(_, n, _)| n == "Touch").map(|(.., p)| p).unwrap();
+        let shown_dir = |x: f64, y: f64, z: f64| solidcraft_doc::apply_vector(&frame, Vec3::new(x, y, z));
+        assert!(
+            view_touch.normal().dot(shown_dir(0.0, 1.0, 0.0)).abs() > 1.0 - 1e-9
+                && (at(50.0, 15.0, 5.0) - view_touch.origin).dot(view_touch.normal()).abs() < 1e-6,
+            "{placing:?}: {view_touch:?}"
+        );
+        let (_, _, vo, vd) = construction_axes(&s).into_iter().find(|(_, n, ..)| n == "Spin").unwrap();
+        let voff = at(50.0, 10.0, 0.0) - vo;
+        assert!(vd.dot(shown_dir(0.0, 0.0, 1.0)).abs() > 1.0 - 1e-9 && (voff - vd * voff.dot(vd)).length() < 1e-6, "{placing:?}: {vo:?} {vd:?}");
+        let (.., vcorner) = construction_points(&s).into_iter().find(|(_, n, _)| n == "Corner").unwrap();
+        assert!(near(vcorner, at(30.0, 20.0, 10.0)), "{placing:?}: {vcorner:?}");
     }
 }
 
