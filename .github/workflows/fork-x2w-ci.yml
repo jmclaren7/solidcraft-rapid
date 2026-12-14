@@ -287,13 +287,8 @@ jobs:
               # Known x2w runner environment exclusions:
               # - gpu_integer_relative_fast_paths_match_ordered_rounding: fails on x2w's llvmpipe (LLVM 22.1.2)
               #   CPU Vulkan driver (upstream Native Linux tests exclude solidcraft-gpu path::).
-              # Temporary upstream goldens-crate regression exclusions (remove when upstream nightly catches up):
-              # - certify::trim_tolerance::fillet_executive_p3: failed 1/16879 on upstream 2d6bc3ddf6 after
-              #   upstream #31486 and #31804 modified solidcore-blend post-#31801 (upstream PR CI skips goldens;
-              #   fork diff in solidcore/ touches only cad-geom/src/surf.rs).
               FAST_SKIP_ARGS=(
                 "--skip" "gpu_integer_relative_fast_paths_match_ordered_rounding"
-                "--skip" "certify::trim_tolerance::fillet_executive_p3"
               )
               HAS_DASH_DASH=false
               for arg in "${EXTRA_ARGS[@]}"; do
