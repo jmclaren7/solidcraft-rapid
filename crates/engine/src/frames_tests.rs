@@ -2769,15 +2769,16 @@ fn construction_picks_on_a_part_whose_move_is_pending_are_found_where_the_design
         run(&mut s, "construct.plane.midplane", json!({"a": {"face": at(0.0, 10.0, 5.0)}, "b": {"face": at(30.0, 10.0, 5.0)}, "name": "Half"}));
         run(&mut s, "construct.point.vertex", json!({"point": {"vertex": at(30.0, 20.0, 10.0)}, "name": "Corner"}));
         let state = s.model.state();
+        let design_geom = |name: &str| {
+            let c = state.construct.iter().find(|c| c.name == name).unwrap();
+            let m = s.doc.feature(c.feature).map_or(solidcraft_doc::IDENTITY, |f| s.doc.component_transform(f.component));
+            if solidcraft_doc::is_identity(&m) { c.geom.clone() } else { c.geom.placed(&m) }
+        };
         let design_plane = |name: &str| {
-            state
-                .construct
-                .iter()
-                .find_map(|c| match &c.geom {
-                    ConstructGeom::Plane(p) if c.name == name => Some(*p),
-                    _ => None,
-                })
-                .unwrap()
+            let ConstructGeom::Plane(p) = design_geom(name) else {
+                panic!("{placing:?}: expected plane for {name}");
+            };
+            p
         };
         let touch = design_plane("Touch");
         assert!(
@@ -2789,39 +2790,31 @@ fn construction_picks_on_a_part_whose_move_is_pending_are_found_where_the_design
             half.normal().dot(turned(1.0, 0.0, 0.0)).abs() > 1.0 - 1e-9 && (placed(15.0, 0.0, 0.0) - half.origin).dot(half.normal()).abs() < 1e-6,
             "{placing:?}: {half:?}"
         );
-        let (o, d) = state
-            .construct
-            .iter()
-            .find_map(|c| match c.geom {
-                ConstructGeom::Axis { origin, dir } if c.name == "Spin" => Some((origin, dir)),
-                _ => None,
-            })
-            .unwrap();
+        let ConstructGeom::Axis { origin: o, dir: d } = design_geom("Spin") else {
+            panic!("{placing:?}: expected axis for Spin");
+        };
         let off = placed(50.0, 10.0, 0.0) - o;
         assert!(d.dot(turned(0.0, 0.0, 1.0)).abs() > 1.0 - 1e-9 && (off - d * off.dot(d)).length() < 1e-6, "{placing:?}: {o:?} {d:?}");
-        let corner = state
-            .construct
-            .iter()
-            .find_map(|c| match c.geom {
-                ConstructGeom::Point(p) if c.name == "Corner" => Some(p),
-                _ => None,
-            })
-            .unwrap();
+        let ConstructGeom::Point(corner) = design_geom("Corner") else {
+            panic!("{placing:?}: expected point for Corner");
+        };
         assert!(near(corner, placed(30.0, 20.0, 10.0)), "{placing:?}: {corner:?}");
-        // View helpers keep the constructs moving with the shown (pending) part.
+        // View helpers transform each construct by its owning component's shown transform, so
+        // Part-owned constructs follow a pending move while Root/Other-owned ones stay at design.
+        let view_mat = if matches!(placing.0, Active::Part) { frame } else { design };
+        let view_pt = |x: f64, y: f64, z: f64| solidcraft_doc::apply_point(&view_mat, Vec3::new(x, y, z));
+        let view_dir = |x: f64, y: f64, z: f64| solidcraft_doc::apply_vector(&view_mat, Vec3::new(x, y, z));
         let view_touch = construction_planes(&s).into_iter().find(|(_, n, _)| n == "Touch").map(|(.., p)| p).unwrap();
-        let shown_pt = |x: f64, y: f64, z: f64| solidcraft_doc::apply_point(&frame, Vec3::new(x, y, z));
-        let shown_dir = |x: f64, y: f64, z: f64| solidcraft_doc::apply_vector(&frame, Vec3::new(x, y, z));
         assert!(
-            view_touch.normal().dot(shown_dir(0.0, 1.0, 0.0)).abs() > 1.0 - 1e-9
-                && (shown_pt(50.0, 15.0, 5.0) - view_touch.origin).dot(view_touch.normal()).abs() < 1e-6,
+            view_touch.normal().dot(view_dir(0.0, 1.0, 0.0)).abs() > 1.0 - 1e-9
+                && (view_pt(50.0, 15.0, 5.0) - view_touch.origin).dot(view_touch.normal()).abs() < 1e-6,
             "{placing:?}: {view_touch:?}"
         );
         let (_, _, vo, vd) = construction_axes(&s).into_iter().find(|(_, n, ..)| n == "Spin").unwrap();
-        let voff = shown_pt(50.0, 10.0, 0.0) - vo;
-        assert!(vd.dot(shown_dir(0.0, 0.0, 1.0)).abs() > 1.0 - 1e-9 && (voff - vd * voff.dot(vd)).length() < 1e-6, "{placing:?}: {vo:?} {vd:?}");
+        let voff = view_pt(50.0, 10.0, 0.0) - vo;
+        assert!(vd.dot(view_dir(0.0, 0.0, 1.0)).abs() > 1.0 - 1e-9 && (voff - vd * voff.dot(vd)).length() < 1e-6, "{placing:?}: {vo:?} {vd:?}");
         let (.., vcorner) = construction_points(&s).into_iter().find(|(_, n, _)| n == "Corner").unwrap();
-        assert!(near(vcorner, shown_pt(30.0, 20.0, 10.0)), "{placing:?}: {vcorner:?}");
+        assert!(near(vcorner, view_pt(30.0, 20.0, 10.0)), "{placing:?}: {vcorner:?}");
     }
 }
 
