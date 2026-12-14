@@ -17,6 +17,7 @@ on:
         default: fast
         options:
           - probe
+          - clean
           - fast
           - ci
           - check
@@ -38,6 +39,14 @@ on:
 permissions:
   contents: read
 
+env:
+  # Keep self-hosted runner disk usage under 200 GB (186.3 GiB) across all jobs.
+  RUNNER_MAX_DISK_USED_GB: "200"
+  RUNNER_PRE_TARGET_USED_GB: "135"
+  RUNNER_POST_TARGET_USED_GB: "175"
+  RUNNER_MIN_FREE_GB: "30"
+  SCCACHE_CACHE_SIZE: "20G"
+
 concurrency:
   group: fork-x2w-ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('{0}-{1}', github.event_name, github.ref) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -58,6 +67,40 @@ jobs:
         shell: bash
 
     steps:
+      - name: Pre-checkout disk headroom guard
+        run: |
+          set -euo pipefail
+          WORK_ROOT="$(realpath -m "${RUNNER_WORKSPACE}/..")"
+          TARGET_DIR="${WORK_ROOT}/solidcraft-x2w-target"
+          mkdir -p "${WORK_ROOT}"
+          used_kib() { df -Pk "${WORK_ROOT}" | awk 'NR==2 {print $3}'; }
+          avail_kib() { df -Pk "${WORK_ROOT}" | awk 'NR==2 {print $4}'; }
+          # Emergency pre-checkout cap: 170 GiB (~182.5 GB) used and >= 25 GiB free.
+          MAX_USED_KIB=$((170 * 1024 * 1024))
+          MIN_AVAIL_KIB=$((25 * 1024 * 1024))
+          if [ "$(used_kib)" -gt "${MAX_USED_KIB}" ] || [ "$(avail_kib)" -lt "${MIN_AVAIL_KIB}" ]; then
+            echo "Pre-checkout disk guard triggered (used=$(( $(used_kib) / 1024 / 1024 )) GiB, avail=$(( $(avail_kib) / 1024 / 1024 )) GiB)"
+            for sc in sccache "${HOME}/.cargo/bin/sccache"; do
+              if command -v "${sc}" >/dev/null 2>&1; then
+                "${sc}" --stop-server >/dev/null 2>&1 || true
+                break
+              fi
+            done
+            rm -rf "${GITHUB_WORKSPACE}/target" "${GITHUB_WORKSPACE}/dist" "${HOME}/.cache/sccache" 2>/dev/null || true
+            find "${TARGET_DIR}" -maxdepth 3 -type d -name incremental -exec rm -rf {} + 2>/dev/null || true
+            find "${WORK_ROOT}/../_diag" -type f -mtime +1 -delete 2>/dev/null || true
+            for prof in x86_64-pc-windows-msvc release profiling wasm32-unknown-unknown goldens clippy debug ci; do
+              if [ "$(used_kib)" -le "${MAX_USED_KIB}" ] && [ "$(avail_kib)" -ge "${MIN_AVAIL_KIB}" ]; then
+                break
+              fi
+              rm -rf "${TARGET_DIR}/${prof}" 2>/dev/null || true
+            done
+            if [ "$(used_kib)" -gt "${MAX_USED_KIB}" ] || [ "$(avail_kib)" -lt "${MIN_AVAIL_KIB}" ]; then
+              rm -rf "${WORK_ROOT}/solidcraft-x2w-sccache"/* 2>/dev/null || true
+            fi
+            echo "Pre-checkout disk guard done (used=$(( $(used_kib) / 1024 / 1024 )) GiB, avail=$(( $(avail_kib) / 1024 / 1024 )) GiB)"
+          fi
+
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
@@ -78,80 +121,6 @@ jobs:
           TARGET_DIR="$(realpath -m "${RUNNER_WORKSPACE}/../solidcraft-x2w-target")"
           SCCACHE_DIR_PATH="$(realpath -m "${RUNNER_WORKSPACE}/../solidcraft-x2w-sccache")"
           mkdir -p "${TARGET_DIR}" "${SCCACHE_DIR_PATH}"
-
-          # Clean stale runner diagnostic logs and leftover workspace build artifacts.
-          find "${RUNNER_WORKSPACE}/../../_diag" -type f -mtime +0 -delete 2>/dev/null || true
-          rm -rf "${GITHUB_WORKSPACE}/target" 2>/dev/null || true
-
-          if command -v sccache >/dev/null 2>&1; then sccache --stop-server >/dev/null 2>&1 || true; fi
-          # Migrate/prune any oversized legacy ~/.cache/sccache or persistent SCCACHE_DIR down to 8 GiB.
-          python3 - "${HOME}/.cache/sccache" "${SCCACHE_DIR_PATH}" <<'PY'
-          import os, sys
-          from pathlib import Path
-          max_bytes = 8 * 1024**3
-          for raw in sys.argv[1:]:
-              root = Path(raw)
-              if not root.is_dir():
-                  continue
-              files = []
-              total = 0
-              for dp, _, fns in os.walk(root):
-                  for fn in fns:
-                      p = Path(dp) / fn
-                      try:
-                          st = p.stat()
-                      except OSError:
-                          continue
-                      files.append((st.st_mtime, st.st_size, p))
-                      total += st.st_size
-              if raw.endswith("/.cache/sccache") and total > 0:
-                  # Legacy dir before SCCACHE_DIR isolation: keep <= 1 GiB or empty if stale.
-                  cap = 0
-              else:
-                  cap = max_bytes
-              if total > cap:
-                  files.sort(key=lambda x: x[0])
-                  for _, sz, p in files:
-                      if total <= cap:
-                          break
-                      try:
-                          p.unlink()
-                          total -= sz
-                      except OSError:
-                          pass
-          PY
-
-          MIN_FREE_KB=$((50 * 1024 * 1024))
-          avail_kb() { df -Pk "${TARGET_DIR}" | awk 'NR==2 {print $4}'; }
-          echo "Free space on TARGET_DIR before target cleanup: $(( $(avail_kb) / 1024 / 1024 )) GiB"
-          df -hT "${TARGET_DIR}" /tmp || true
-          if [ "$(avail_kb)" -lt "${MIN_FREE_KB}" ]; then
-            echo "Free space < 50 GiB; inspecting caches and removing non-PR target profiles..."
-            du -sh "${TARGET_DIR}" "${TARGET_DIR}"/* "${SCCACHE_DIR_PATH}" "${HOME}/.cache/sccache" "${RUNNER_WORKSPACE}/.."/* 2>/dev/null || true
-            rm -rf "${TARGET_DIR}/x86_64-pc-windows-msvc" "${TARGET_DIR}/debug" "${TARGET_DIR}/release" "${TARGET_DIR}/wasm32-unknown-unknown" "${TARGET_DIR}/ci/incremental" "${TARGET_DIR}/goldens/incremental" "${TARGET_DIR}/tmp" 2>/dev/null || true
-            echo "Free space after removing non-PR target profiles/incremental: $(( $(avail_kb) / 1024 / 1024 )) GiB"
-          fi
-          if [ "$(avail_kb)" -lt "${MIN_FREE_KB}" ]; then
-            find "${TARGET_DIR}" -type f -mmin +90 -delete 2>/dev/null || true
-            find "${TARGET_DIR}" -type d -empty -delete 2>/dev/null || true
-            echo "Free space after pruning >90m target artifacts: $(( $(avail_kb) / 1024 / 1024 )) GiB"
-          fi
-          if [ "$(avail_kb)" -lt "$((45 * 1024 * 1024))" ]; then
-            echo "Disk still < 45 GiB; clearing ${TARGET_DIR}/ci and ${TARGET_DIR}/goldens..."
-            rm -rf "${TARGET_DIR}/ci" "${TARGET_DIR}/goldens" 2>/dev/null || true
-            echo "Free space after clearing ci/goldens targets: $(( $(avail_kb) / 1024 / 1024 )) GiB"
-          fi
-          if [ "$(avail_kb)" -lt "$((42 * 1024 * 1024))" ]; then
-            echo "Disk still < 42 GiB; clearing ${SCCACHE_DIR_PATH} and ~/.cargo/registry/cache..."
-            rm -rf "${SCCACHE_DIR_PATH}"/* "${HOME}/.cargo/registry/cache" 2>/dev/null || true
-            echo "Free space after clearing sccache/registry cache: $(( $(avail_kb) / 1024 / 1024 )) GiB"
-          fi
-          if [ "$(avail_kb)" -lt "$((38 * 1024 * 1024))" ]; then
-            echo "WARNING: Free space still < 38 GiB ($(( $(avail_kb) / 1024 / 1024 )) GiB); clearing solidcraft-x2w-xwin-cache..."
-            rm -rf "${RUNNER_WORKSPACE}/../solidcraft-x2w-xwin-cache" 2>/dev/null || true
-            df -hT "${TARGET_DIR}" || true
-          fi
-
           XDG_DATA_HOME="${RUNNER_TEMP}/xdg-data"
           XDG_CACHE_HOME="${RUNNER_TEMP}/xdg-cache"
           IMPORT_CACHE="${RUNNER_TEMP}/solidcraft-imports"
@@ -182,15 +151,22 @@ jobs:
           fi
 
           if command -v sccache >/dev/null 2>&1; then
+            # Stop any existing server so the configured SCCACHE_DIR and SCCACHE_CACHE_SIZE take effect.
+            sccache --stop-server >/dev/null 2>&1 || true
             {
               echo "RUSTC_WRAPPER=sccache"
               echo "SCCACHE_DIR=${SCCACHE_DIR_PATH}"
-              echo "SCCACHE_CACHE_SIZE=8G"
+              echo "SCCACHE_CACHE_SIZE=${SCCACHE_CACHE_SIZE}"
             } >> "${GITHUB_ENV}"
-            echo "Enabled RUSTC_WRAPPER=sccache (SCCACHE_DIR=${SCCACHE_DIR_PATH}, SCCACHE_CACHE_SIZE=8G)"
+            echo "Enabled RUSTC_WRAPPER=sccache (SCCACHE_DIR=${SCCACHE_DIR_PATH}, SCCACHE_CACHE_SIZE=${SCCACHE_CACHE_SIZE})"
           fi
 
           echo "Using persistent CARGO_TARGET_DIR=${TARGET_DIR}"
+
+      - name: Enforce pre-build disk budget (<200 GB)
+        run: |
+          set -euo pipefail
+          python3 -I .github/scripts/fork_runner_disk.py --phase pre --job-kind check
 
       - name: Runner environment probe
         run: |
@@ -217,7 +193,7 @@ jobs:
           done
 
       - name: Verify Rust toolchain from rust-toolchain.toml
-        if: ${{ (github.event.inputs.mode || 'fast') != 'probe' }}
+        if: ${{ !contains(fromJSON('["probe","clean"]'), github.event.inputs.mode || 'fast') }}
         run: |
           set -euo pipefail
           command -v cargo >/dev/null 2>&1 || {
@@ -229,13 +205,13 @@ jobs:
           rustup target list --installed
 
       - name: Fetch origin/main for merge-base comparison
-        if: ${{ (github.event.inputs.mode || 'fast') != 'probe' }}
+        if: ${{ !contains(fromJSON('["probe","clean"]'), github.event.inputs.mode || 'fast') }}
         run: |
           set -euo pipefail
           git fetch origin main
 
       - name: Prepare solidcore upstream TestFiles (cached)
-        if: ${{ (github.event.inputs.mode || 'fast') != 'probe' }}
+        if: ${{ !contains(fromJSON('["probe","clean"]'), github.event.inputs.mode || 'fast') }}
         run: |
           set -euo pipefail
           if [ ! -f solidcore/scripts/upstream-pin.env ]; then
@@ -262,7 +238,7 @@ jobs:
           echo "Populated solidcore/upstream at ${UPSTREAM_COMMIT}"
 
       - name: Run check mode
-        if: ${{ (github.event.inputs.mode || 'fast') != 'probe' }}
+        if: ${{ !contains(fromJSON('["probe","clean"]'), github.event.inputs.mode || 'fast') }}
         env:
           CHECK_MODE: ${{ github.event.inputs.mode || 'fast' }}
           CHECK_PACKAGES: ${{ github.event.inputs.packages || '' }}
@@ -309,6 +285,8 @@ jobs:
               else
                 FAST_EXTRA+=("--" "${FAST_SKIP_ARGS[@]}")
               fi
+              echo "Running: python3 -I .github/scripts/test_fork_runner_disk.py" | tee -a "${LOG_FILE}"
+              python3 -I .github/scripts/test_fork_runner_disk.py 2>&1 | tee -a "${LOG_FILE}"
               echo "Running: cargo xtask fmt --check" | tee -a "${LOG_FILE}"
               cargo xtask fmt --check 2>&1 | tee -a "${LOG_FILE}"
               echo "Running: cargo xtask fast --base origin/main ${PKG_ARGS[*]} ${FAST_EXTRA[*]}" | tee -a "${LOG_FILE}"
@@ -440,6 +418,21 @@ jobs:
               req("POST", f"{api_base}/issues/{pr}/comments", {"body": body})
           PY
 
+      - name: Compiler cache statistics
+        if: always()
+        run: |
+          if command -v sccache >/dev/null 2>&1 && [ -n "${RUSTC_WRAPPER:-}" ]; then
+            sccache --show-stats || true
+          fi
+
+      - name: Enforce post-job disk budget (<200 GB)
+        if: always()
+        run: |
+          set -euo pipefail
+          if [ -f .github/scripts/fork_runner_disk.py ]; then
+            python3 -I .github/scripts/fork_runner_disk.py --phase post --job-kind check
+          fi
+
   release:
     name: Preview release (Windows x64 via x2w)
     if: >-
@@ -457,6 +450,40 @@ jobs:
       CARGO_XWIN_VERSION: "0.24.2"
 
     steps:
+      - name: Pre-checkout disk headroom guard
+        run: |
+          set -euo pipefail
+          WORK_ROOT="$(realpath -m "${RUNNER_WORKSPACE}/..")"
+          TARGET_DIR="${WORK_ROOT}/solidcraft-x2w-target"
+          mkdir -p "${WORK_ROOT}"
+          used_kib() { df -Pk "${WORK_ROOT}" | awk 'NR==2 {print $3}'; }
+          avail_kib() { df -Pk "${WORK_ROOT}" | awk 'NR==2 {print $4}'; }
+          # Emergency pre-checkout cap: 170 GiB (~182.5 GB) used and >= 25 GiB free.
+          MAX_USED_KIB=$((170 * 1024 * 1024))
+          MIN_AVAIL_KIB=$((25 * 1024 * 1024))
+          if [ "$(used_kib)" -gt "${MAX_USED_KIB}" ] || [ "$(avail_kib)" -lt "${MIN_AVAIL_KIB}" ]; then
+            echo "Pre-checkout disk guard triggered (used=$(( $(used_kib) / 1024 / 1024 )) GiB, avail=$(( $(avail_kib) / 1024 / 1024 )) GiB)"
+            for sc in sccache "${HOME}/.cargo/bin/sccache"; do
+              if command -v "${sc}" >/dev/null 2>&1; then
+                "${sc}" --stop-server >/dev/null 2>&1 || true
+                break
+              fi
+            done
+            rm -rf "${GITHUB_WORKSPACE}/target" "${GITHUB_WORKSPACE}/dist" "${HOME}/.cache/sccache" 2>/dev/null || true
+            find "${TARGET_DIR}" -maxdepth 3 -type d -name incremental -exec rm -rf {} + 2>/dev/null || true
+            find "${WORK_ROOT}/../_diag" -type f -mtime +1 -delete 2>/dev/null || true
+            for prof in ci clippy goldens debug wasm32-unknown-unknown profiling release x86_64-pc-windows-msvc; do
+              if [ "$(used_kib)" -le "${MAX_USED_KIB}" ] && [ "$(avail_kib)" -ge "${MIN_AVAIL_KIB}" ]; then
+                break
+              fi
+              rm -rf "${TARGET_DIR}/${prof}" 2>/dev/null || true
+            done
+            if [ "$(used_kib)" -gt "${MAX_USED_KIB}" ] || [ "$(avail_kib)" -lt "${MIN_AVAIL_KIB}" ]; then
+              rm -rf "${WORK_ROOT}/solidcraft-x2w-sccache"/* 2>/dev/null || true
+            fi
+            echo "Pre-checkout disk guard done (used=$(( $(used_kib) / 1024 / 1024 )) GiB, avail=$(( $(avail_kib) / 1024 / 1024 )) GiB)"
+          fi
+
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
@@ -489,28 +516,6 @@ jobs:
           XWIN_CACHE="$(realpath -m "${RUNNER_WORKSPACE}/../solidcraft-x2w-xwin-cache")"
           SCCACHE_DIR_PATH="$(realpath -m "${RUNNER_WORKSPACE}/../solidcraft-x2w-sccache")"
           mkdir -p "${TARGET_DIR}" "${XWIN_CACHE}" "${SCCACHE_DIR_PATH}"
-
-          find "${RUNNER_WORKSPACE}/../../_diag" -type f -mtime +0 -delete 2>/dev/null || true
-          rm -rf "${GITHUB_WORKSPACE}/target" 2>/dev/null || true
-          if command -v sccache >/dev/null 2>&1; then sccache --stop-server >/dev/null 2>&1 || true; fi
-
-          MIN_FREE_KB=$((35 * 1024 * 1024))
-          avail_kb() { df -Pk "${TARGET_DIR}" | awk 'NR==2 {print $4}'; }
-          echo "Free space on TARGET_DIR before cleanup: $(( $(avail_kb) / 1024 / 1024 )) GiB"
-          if [ "$(avail_kb)" -lt "${MIN_FREE_KB}" ]; then
-            rm -rf "${TARGET_DIR}/ci" "${TARGET_DIR}/goldens" "${TARGET_DIR}/debug" "${TARGET_DIR}/release" "${TARGET_DIR}/wasm32-unknown-unknown" "${TARGET_DIR}/x86_64-pc-windows-msvc/release/incremental" "${TARGET_DIR}/tmp" "${HOME}/.cache/sccache" 2>/dev/null || true
-            echo "Free space after clearing PR/debug targets: $(( $(avail_kb) / 1024 / 1024 )) GiB"
-          fi
-          if [ "$(avail_kb)" -lt "${MIN_FREE_KB}" ]; then
-            find "${TARGET_DIR}" -type f -mmin +360 -delete 2>/dev/null || true
-            find "${TARGET_DIR}" -type d -empty -delete 2>/dev/null || true
-            echo "Free space after pruning >6h target artifacts: $(( $(avail_kb) / 1024 / 1024 )) GiB"
-          fi
-          if [ "$(avail_kb)" -lt "$((25 * 1024 * 1024))" ]; then
-            rm -rf "${SCCACHE_DIR_PATH}"/* 2>/dev/null || true
-            echo "Free space after clearing sccache: $(( $(avail_kb) / 1024 / 1024 )) GiB"
-          fi
-
           {
             echo "CARGO_TARGET_DIR=${TARGET_DIR}"
             echo "XWIN_CACHE_DIR=${XWIN_CACHE}"
@@ -533,15 +538,22 @@ jobs:
           fi
 
           if command -v sccache >/dev/null 2>&1; then
+            # Stop any existing server so the configured SCCACHE_DIR and SCCACHE_CACHE_SIZE take effect.
+            sccache --stop-server >/dev/null 2>&1 || true
             {
               echo "RUSTC_WRAPPER=sccache"
               echo "SCCACHE_DIR=${SCCACHE_DIR_PATH}"
-              echo "SCCACHE_CACHE_SIZE=8G"
+              echo "SCCACHE_CACHE_SIZE=${SCCACHE_CACHE_SIZE}"
             } >> "${GITHUB_ENV}"
           fi
 
           echo "CARGO_TARGET_DIR=${TARGET_DIR}"
           echo "XWIN_CACHE_DIR=${XWIN_CACHE}"
+
+      - name: Enforce pre-build disk budget (<200 GB)
+        run: |
+          set -euo pipefail
+          python3 -I .github/scripts/fork_runner_disk.py --phase pre --job-kind release
 
       - name: Prepare Windows x64 cross-compilation toolchain (cargo-xwin + LLVM)
         run: |
@@ -649,7 +661,7 @@ jobs:
         if: always()
         run: |
           if command -v sccache >/dev/null 2>&1 && [ -n "${RUSTC_WRAPPER:-}" ]; then
-            sccache --show-stats
+            sccache --show-stats || true
           fi
 
       - name: Verify PE binaries and package Windows x64 portable zip
@@ -1002,3 +1014,10 @@ jobs:
                   sf.write("\n".join(lines) + "\n")
           PY
 
+      - name: Enforce post-job disk budget (<200 GB)
+        if: always()
+        run: |
+          set -euo pipefail
+          if [ -f .github/scripts/fork_runner_disk.py ]; then
+            python3 -I .github/scripts/fork_runner_disk.py --phase post --job-kind release
+          fi
