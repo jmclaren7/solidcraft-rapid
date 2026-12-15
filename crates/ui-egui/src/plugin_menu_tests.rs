@@ -3604,7 +3604,7 @@ fn sketch_edit_keeps_valid_face_pick_and_clears_invalidated_face_pick() {
     pick_top_face(&mut h);
 
     // Editing the base sketch without invalidating the picked top face preserves the pick.
-    h.app.open_sketch(sk, None, None, false);
+    h.app.open_sketch(sk, None, None, crate::SketchOpen::Edit);
     h.frames(2);
     assert!(h.app.plugin_menu.dialog().unwrap().aside_for_sketch);
     assert!(crate::scenario::handle_at("plugin_dialog:run").is_none());
@@ -3617,7 +3617,7 @@ fn sketch_edit_keeps_valid_face_pick_and_clears_invalidated_face_pick() {
     assert_eq!(picking(&h.app), Some(id));
 
     // Cancelling a sketch edit also restores the dialog cleanly.
-    h.app.open_sketch(sk, None, None, false);
+    h.app.open_sketch(sk, None, None, crate::SketchOpen::Edit);
     h.frames(2);
     assert!(h.app.plugin_menu.dialog().unwrap().aside_for_sketch);
     h.app.run("sketch.cancel", json!({})).unwrap();
@@ -3627,7 +3627,7 @@ fn sketch_edit_keeps_valid_face_pick_and_clears_invalidated_face_pick() {
     assert_eq!(picks(&h)[0].len(), 1);
 
     // Deleting the profile geometry that created the picked face invalidates and clears the pick.
-    h.app.open_sketch(sk, None, None, false);
+    h.app.open_sketch(sk, None, None, crate::SketchOpen::Edit);
     h.frames(2);
     h.app.run("sketch.delete", json!({"entities": rect["curves"]})).unwrap();
     h.app.finish_sketch();
