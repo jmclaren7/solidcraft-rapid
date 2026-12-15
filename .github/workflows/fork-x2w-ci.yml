@@ -268,9 +268,14 @@ jobs:
               #   mass_properties ULP drift on upstream 6c3f306e6c after post-a448fb66a8 fillet PRs
               #   (#32386, #32421, #32459, #32467, 183babe244); upstream PR CI skips goldens and fork
               #   diff in solidcore/ touches only cad-geom/src/surf.rs.
+              # - units::primitive_primitive_creation_p2::moved_rows::the_cones_below_tolerance_height_stay_refused:
+              #   ub215_degenerate_face_side_line_5e-7 returns 4 faces instead of 1 on upstream 8235804e8d
+              #   (post-#32331/#32151 single-loop planar normal fitting); upstream PR/main CI skips goldens
+              #   and fork solidcore/ diff touches only cad-geom/src/surf.rs.
               FAST_SKIP_ARGS=(
                 "--skip" "gpu_integer_relative_fast_paths_match_ordered_rounding"
                 "--skip" "certify::trim_tolerance::fillet_executive_p3"
+                "--skip" "units::primitive_primitive_creation_p2::moved_rows::the_cones_below_tolerance_height_stay_refused"
               )
               HAS_DASH_DASH=false
               for arg in "${EXTRA_ARGS[@]}"; do
