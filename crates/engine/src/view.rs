@@ -1539,8 +1539,16 @@ fn build_scene(
         } else {
             Vec::new()
         };
+        let thickness = matches!(s.analysis, Some(crate::SurfaceAnalysis::Thickness { .. }))
+            .then(|| s.thickness_map(body))
+            .flatten()
+            .filter(|m| m.skipped.is_none() && std::ptr::eq(m.source_mesh.as_ptr(), Arc::as_ptr(&mesh)));
+        let (drawn_mesh, values) = match thickness {
+            Some(m) => (Arc::clone(&m.mesh), Some(m.values.clone())),
+            None => (Arc::clone(&mesh), None),
+        };
         sc.meshes.push(SceneMesh {
-            mesh: Arc::clone(&mesh),
+            mesh: drawn_mesh,
             color,
             face_colors,
             face_turns,
@@ -1549,12 +1557,7 @@ fn build_scene(
             shown,
             closed: body.is_closed(),
             hatch: Default::default(),
-            // A Thickness analysis's values, measured at this mesh's positions.
-            values: matches!(s.analysis, Some(crate::SurfaceAnalysis::Thickness { .. }))
-                .then(|| s.thickness_map(body))
-                .flatten()
-                .filter(|m| m.skipped.is_none() && Arc::ptr_eq(&m.mesh, &mesh))
-                .map(|m| m.values.clone()),
+            values,
             motion_slot,
         });
         let at = sc.meshes.len() - 1;
@@ -2373,7 +2376,10 @@ mod tests {
         // negated, which the picture colours by.
         s.execute("inspect.thickness", &json!({"min": 25})).unwrap();
         let sc = scene(&s, &cam).unwrap();
-        assert_eq!(sc.analysis.unwrap().mode, solidcraft_viewport::AnalysisMode::Values { low: -50.0, high: -25.0 });
+        assert_eq!(
+            sc.analysis.unwrap().mode,
+            solidcraft_viewport::AnalysisMode::Thickness { low: -50.0, high: -25.0, clip_low: false, focus: false }
+        );
         let m = &sc.meshes[0];
         let values = m.values.as_ref().expect("thickness values");
         assert_eq!(values.len(), m.mesh.positions.len());
