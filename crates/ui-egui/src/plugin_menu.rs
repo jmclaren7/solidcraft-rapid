@@ -1532,6 +1532,13 @@ pub(crate) fn forget_options(app: &mut SolveApp, plugin: &str) {
     app.plugin_menu.dialogs.retain(|dialog| dialog.plugin.id != plugin);
 }
 
+/// A paused dialog cannot be cancelled from its window. Release it and its
+/// picks when the owning tab closes, even if another design is active.
+pub(crate) fn document_closing(menu: &mut State, session: u64) {
+    // Only a paused picker belongs to this cleanup. Other dialogs keep their runs and replies.
+    menu.dialogs.retain(|dialog| dialog.session != session || dialog.sketch_faces.is_none());
+}
+
 /// The dialog of one plugin entry.
 pub(crate) struct EntryDialog {
     /// Names this dialog's window and its runs; no other open dialog has it.
@@ -1583,6 +1590,8 @@ pub(crate) struct EntryDialog {
     /// The design the selection fields' picks were made on. A change to it (an edit, an undo, an
     /// update) clears them: a reference into an older model never stands for another item.
     pub(crate) picked_on: Option<Arc<solidcraft_engine::doc::Document>>,
+    /// While drawing a new sketch, this dialog waits for its picked faces to be checked.
+    sketch_faces: Option<SketchFaces>,
     /// The picks were cleared because the design changed: the dialog says so until the next pick.
     pub(crate) picks_cleared: bool,
     /// The dialog's Preview box: the host draws what Run would change while the fields are filled.
@@ -1604,18 +1613,6 @@ pub(crate) struct EntryDialog {
     validation_gate: Option<Arc<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>>,
     /// Its first result has been shown: later previews leave the user's camera alone.
     preview_drawn: bool,
-    /// Hidden while a sketch (or Create Sketch's plane pick) opened while this dialog was open
-    /// is active, so it stays out of the sketch's way and returns when the sketch closes.
-    pub(crate) aside_for_sketch: bool,
-    /// Selection-field index active in the viewport picker when this dialog stepped aside.
-    aside_pick_field: Option<usize>,
-    /// Design id when this dialog stepped aside, so replacing the document never keeps old picks.
-    aside_doc_id: Option<String>,
-    /// Sketch active when this dialog opened (so opening a plugin dialog inside a sketch keeps it
-    /// visible during that sketch).
-    opened_in_sketch: Option<u64>,
-    /// Whether Create Sketch's plane picker was already open when this dialog opened.
-    opened_picking_plane: bool,
 }
 
 struct FileJob {
@@ -1708,7 +1705,7 @@ fn apply_hook_reply(dialog: &mut EntryDialog, generation: u64, update: solidcraf
 fn poll_hooks(app: &mut SolveApp, ctx: &egui::Context) {
     let now = crate::now_ms();
     for dialog in &mut app.plugin_menu.dialogs {
-        if dialog.aside_for_sketch {
+        if dialog.sketch_faces.is_some() {
             continue;
         }
         let Some(hook) = &mut dialog.hook else { continue };
@@ -1902,26 +1899,8 @@ fn open_entry_at(app: &mut SolveApp, p: usize, e: usize, source: Option<String>,
     // The entry's dialog is already open on this design: it keeps its values, and stays where it
     // is. Another design's dialog for the same entry belongs to that design.
     let session = app.session.uid;
-    let opened_in_sketch = app.session.active_sketch;
-    let opened_picking_plane = app.picking_sketch_plane();
     if let Some(id) = app.plugin_menu.dialogs.iter().find(|d| d.plugin.id == plugin.id && d.entry == entry.name && d.session == session).map(|d| d.id)
     {
-        let mut resumed_field = None;
-        if let Some(dialog) = app.plugin_menu.dialogs.iter_mut().find(|d| d.id == id)
-            && dialog.aside_for_sketch
-        {
-            dialog.aside_for_sketch = false;
-            dialog.opened_in_sketch = opened_in_sketch;
-            dialog.opened_picking_plane = opened_picking_plane;
-            preserve_valid_picks_after_sketch(&app.session, dialog);
-            resumed_field = dialog.aside_pick_field.take();
-        }
-        if let Some(field) = resumed_field
-            && app.dialog.is_none()
-            && app.tool.is_none()
-        {
-            let _ = start_picking(app, id, field);
-        }
         if let Some(source) = source {
             if let Some(dialog) = app.plugin_menu.dialogs.iter_mut().find(|d| d.id == id) {
                 dialog.source_scope = solidcraft_engine::io::vfs::current_scope();
@@ -2011,6 +1990,7 @@ fn open_entry_at(app: &mut SolveApp, p: usize, e: usize, source: Option<String>,
         zip_target: false,
         replace_existing: false,
         picked_on: prefilled.then(|| app.session.doc.clone()),
+        sketch_faces: None,
         picks_cleared: false,
         preview: !no_preview && !quiet,
         quiet,
@@ -2024,11 +2004,6 @@ fn open_entry_at(app: &mut SolveApp, p: usize, e: usize, source: Option<String>,
         #[cfg(test)]
         validation_gate: None,
         preview_drawn: false,
-        aside_for_sketch: false,
-        aside_pick_field: None,
-        aside_doc_id: None,
-        opened_in_sketch,
-        opened_picking_plane,
     });
     if quiet {
         if let Err(error) = run_dialog(app, id) {
@@ -2580,7 +2555,7 @@ fn start_picking_listed(app: &mut SolveApp, id: u64, field: usize, listed: bool)
         keep_picks(app, &d);
     }
     let Some(dialog) = app.plugin_menu.dialogs.iter_mut().find(|d| d.id == id) else { return false };
-    if dialog.session != app.session.uid || dialog.running.is_some() {
+    if dialog.session != app.session.uid || dialog.running.is_some() || dialog.sketch_faces.is_some() {
         return false;
     }
     let mut picker = crate::dialogs::Dialog::new(crate::dialogs::Kind::PluginPick { dialog: id }, dialog.selection_inputs());
@@ -2631,135 +2606,53 @@ fn keep_picks(app: &mut SolveApp, picker: &crate::dialogs::Dialog) {
     }
 }
 
-fn sketching_now(app: &SolveApp) -> bool {
-    app.picking_sketch_plane() || app.session.active_sketch.is_some() || app.session.active_sheet_sketch.is_some()
-}
+/// A face pick needs both its original geometry and its placement in the world.
+/// Weak identities do not keep an old model alive while a sketch is open.
+pub(crate) type SketchFaces = std::collections::BTreeMap<String, (solidcraft_kernel::WeakBodyIdentity, solidcraft_engine::doc::SharedMat)>;
 
-fn should_step_aside_for_sketch(app: &SolveApp, dialog: &EntryDialog) -> bool {
-    dialog.session == app.session.uid
-        && sketching_now(app)
-        && ((app.picking_sketch_plane() && !dialog.opened_picking_plane)
-            || (app.session.active_sketch.is_some() && dialog.opened_in_sketch.is_none())
-            || app.session.active_sheet_sketch.is_some())
-}
-
-fn all_picks_exist(session: &solidcraft_engine::Session, dialog: &EntryDialog) -> bool {
-    dialog
-        .fields
+/// Only pause dialogs whose picks are all faces on this revision. Other
+/// selection kinds still follow the usual invalidation rule on a design edit.
+pub(crate) fn before_sketch(app: &mut SolveApp) -> Vec<(u64, SketchFaces)> {
+    if app.plugin_menu.dialogs.is_empty() {
+        return Vec::new();
+    }
+    sync_picks(app);
+    let world = std::cell::LazyCell::new(|| app.session.world_state().ok());
+    app.plugin_menu
+        .dialogs
         .iter()
-        .flatten()
-        .filter_map(|(_, input)| match input {
-            Input::Selection(picks) => Some(picks),
-            _ => None,
+        .filter_map(|dialog| {
+            if dialog.session != app.session.uid
+                || dialog.running.is_some()
+                || dialog.form_guard.is_some()
+                || dialog.picked_on.as_ref().is_none_or(|doc| !Arc::ptr_eq(doc, &app.session.doc))
+            {
+                return None;
+            }
+            let mut faces = SketchFaces::new();
+            for (_, input) in dialog.fields.iter().flatten() {
+                let Input::Selection(picks) = input else { continue };
+                for pick in picks {
+                    let Sel::Face { body, .. } = pick else { return None };
+                    let placed = world.as_ref()?.body(body)?;
+                    faces.insert(body.clone(), (placed.body.weak_identity(), placed.source_transform.clone()));
+                }
+            }
+            (!faces.is_empty()).then_some((dialog.id, faces))
         })
-        .flatten()
-        .all(|pick| solidcraft_engine::plugin::pick_exists(session, pick))
+        .collect()
 }
 
-fn preserve_valid_picks_after_sketch(session: &solidcraft_engine::Session, dialog: &mut EntryDialog) {
-    let same_doc = dialog.aside_doc_id.take().as_deref() == Some(session.document_id.as_str());
-    if same_doc
-        && dialog.form_guard.is_none()
-        && dialog.picked_on.as_ref().is_some_and(|on| !Arc::ptr_eq(on, &session.doc))
-        && all_picks_exist(session, dialog)
-    {
-        dialog.picked_on = Some(session.doc.clone());
-        dialog.picks_cleared = false;
-    }
-}
-
-/// Save an active plugin viewport picker before Create Sketch or Edit Sketch takes `app.dialog`.
-pub(crate) fn park_picking_for_sketch(app: &mut SolveApp) {
-    let Some(picker) = app.dialog.take() else { return };
-    if let crate::dialogs::Kind::PluginPick { dialog: id } = picker.kind {
-        let active = picker.active;
-        keep_picks(app, &picker);
-        if let Some(dialog) = app.plugin_menu.dialogs.iter_mut().find(|d| d.id == id && d.session == app.session.uid) {
-            dialog.aside_pick_field = Some(active);
+/// Only a successful sketch start takes the viewport away from the picker.
+pub(crate) fn pause_for_sketch(app: &mut SolveApp, saved: Vec<(u64, SketchFaces)>) {
+    for (id, faces) in saved {
+        if picking(app) == Some(id) {
+            app.dialog = None;
         }
-    } else {
-        app.dialog = Some(picker);
-    }
-}
-
-/// Clear sketch-aside state when the current tab's design is replaced (`File › New`, `Open`, etc.).
-pub(crate) fn document_replaced(app: &mut SolveApp) {
-    let session = app.session.uid;
-    for dialog in &mut app.plugin_menu.dialogs {
-        if dialog.session == session {
-            dialog.aside_for_sketch = false;
-            dialog.aside_pick_field = None;
-            dialog.aside_doc_id = None;
-            dialog.opened_in_sketch = None;
-            dialog.opened_picking_plane = false;
+        if let Some(dialog) = app.plugin_menu.dialogs.iter_mut().find(|d| d.id == id) {
+            dialog.sketch_faces = Some(faces);
         }
     }
-}
-
-/// Step open plugin dialogs aside while a sketch (or Create Sketch's plane pick) is active, and
-/// bring them back once it ends with any picks that still exist in the design preserved.
-/// Returns the ids of dialogs that resumed from stepping aside during this call.
-pub(crate) fn sync_sketch_aside(app: &mut SolveApp) -> Vec<u64> {
-    let session = app.session.uid;
-    let active_sketch = app.session.active_sketch;
-    let active_sheet_sketch = app.session.active_sheet_sketch.is_some();
-    let picking_plane = app.picking_sketch_plane();
-    let active_picker = picking(app);
-    let mut resumed = Vec::new();
-    let mut park_picker_for: Option<u64> = None;
-    let mut resume_picker: Option<(u64, usize)> = None;
-
-    for dialog in &mut app.plugin_menu.dialogs {
-        if dialog.session != session {
-            continue;
-        }
-        if !picking_plane {
-            dialog.opened_picking_plane = false;
-        }
-        if dialog.opened_in_sketch.is_some() && active_sketch != dialog.opened_in_sketch {
-            dialog.opened_in_sketch = None;
-        }
-        let step_aside =
-            (picking_plane && !dialog.opened_picking_plane) || (active_sketch.is_some() && dialog.opened_in_sketch.is_none()) || active_sheet_sketch;
-        if step_aside {
-            if !dialog.aside_for_sketch {
-                dialog.aside_for_sketch = true;
-                dialog.aside_doc_id = Some(app.session.document_id.clone());
-            }
-            if active_picker == Some(dialog.id) {
-                park_picker_for = Some(dialog.id);
-            }
-        } else if dialog.aside_for_sketch {
-            dialog.aside_for_sketch = false;
-            resumed.push(dialog.id);
-            preserve_valid_picks_after_sketch(&app.session, dialog);
-            if let Some(field) = dialog.aside_pick_field.take() {
-                resume_picker = Some((dialog.id, field));
-            }
-        } else if let Some(field) = dialog.aside_pick_field.take() {
-            resume_picker = Some((dialog.id, field));
-        }
-    }
-
-    if let Some(id) = park_picker_for
-        && picking(app) == Some(id)
-        && let Some(picker) = app.dialog.take()
-    {
-        let active = picker.active;
-        keep_picks(app, &picker);
-        if let Some(dialog) = app.plugin_menu.dialogs.iter_mut().find(|d| d.id == id && d.session == session) {
-            dialog.aside_pick_field = Some(active);
-        }
-    }
-
-    if let Some((id, field)) = resume_picker
-        && app.dialog.is_none()
-        && app.tool.is_none()
-    {
-        let _ = start_picking(app, id, field);
-    }
-
-    resumed
 }
 
 /// Keep the picking and the picks true to the design: take the viewport's picks into their
@@ -2779,10 +2672,7 @@ fn sync_picks(app: &mut SolveApp) {
             });
         if !panel_owner
             && owner.is_none_or(|d| {
-                d.aside_for_sketch
-                    || d.session != app.session.uid
-                    || d.running.is_some()
-                    || app.dialog.as_ref().is_some_and(|picker| !d.pickable(picker.active))
+                d.session != app.session.uid || d.running.is_some() || app.dialog.as_ref().is_some_and(|picker| !d.pickable(picker.active))
             })
         {
             if let Some(d) = app.dialog.take() {
@@ -2796,7 +2686,24 @@ fn sync_picks(app: &mut SolveApp) {
     let (session, doc) = (app.session.uid, app.session.doc.clone());
     let picker = picking(app);
     for dialog in &mut app.plugin_menu.dialogs {
-        if dialog.aside_for_sketch || dialog.session != session || dialog.picked_on.as_ref().is_none_or(|on| Arc::ptr_eq(on, &doc)) {
+        if dialog.session != session {
+            continue;
+        }
+        if dialog.sketch_faces.is_some() && app.session.active_sketch.is_some() {
+            continue;
+        }
+        if let Some(faces) = dialog.sketch_faces.take() {
+            // Cancelling a sketch restores the old document, but a pending move
+            // can still place its bodies elsewhere. Check the displayed model.
+            if let Ok(world) = app.session.world_state()
+                && faces
+                    .iter()
+                    .all(|(name, (old, placement))| world.body(name).is_some_and(|now| old.matches(&now.body) && &now.source_transform == placement))
+            {
+                dialog.picked_on = Some(doc.clone());
+                continue;
+            }
+        } else if dialog.picked_on.as_ref().is_none_or(|on| Arc::ptr_eq(on, &doc)) {
             continue;
         }
         if dialog.form_guard.is_some() {
@@ -2862,6 +2769,9 @@ impl EntryDialog {
     }
 
     fn ready_with_font_preview(&self, app: &SolveApp, font_preview: Option<&(String, String)>) -> Result<Value, String> {
+        if self.sketch_faces.is_some() {
+            return Err(tr!(app, "ui.plugin_dialog_finish_tool").into());
+        }
         if self.session != app.session.uid {
             return Err(tr!(app, "ui.plugin_dialog_other_design").into());
         }
@@ -2975,25 +2885,10 @@ pub(crate) fn preview_commands(app: &SolveApp) -> Option<(u64, String, Vec<(Stri
     }
     let dialog = match picking(app) {
         Some(id) => app.plugin_menu.dialogs.iter().find(|d| d.id == id),
-        // An unseen run of an entry that skips its dialog leaves the preview to the form shown;
-        // dialogs stepped aside while sketching are suppressed until sketching finishes.
-        None => app
-            .plugin_menu
-            .dialogs
-            .iter()
-            .rev()
-            .find(|d| d.session == app.session.uid && !d.quiet && !d.aside_for_sketch && !should_step_aside_for_sketch(app, d)),
+        // An unseen run of an entry that skips its dialog leaves the preview to the form shown.
+        None => app.plugin_menu.dialogs.iter().rev().find(|d| d.session == app.session.uid && !d.quiet && d.sketch_faces.is_none()),
     }?;
-    if dialog.quiet
-        || dialog.aside_for_sketch
-        || should_step_aside_for_sketch(app, dialog)
-        || dialog.read
-        || dialog.job
-        || dialog.no_preview
-        || dialog.opens.is_some()
-        || !dialog.preview
-        || dialog.running.is_some()
-    {
+    if dialog.read || dialog.job || dialog.no_preview || dialog.opens.is_some() || !dialog.preview || dialog.running.is_some() {
         return None;
     }
     let params = dialog.ready_with_font_preview(app, dialog.font_preview.as_ref()).ok()?;
@@ -3417,7 +3312,6 @@ fn open_requested_forms(app: &mut SolveApp, reply: &Value, source_guard: Option<
 /// Draw every open entry dialog, each in its own window.
 pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context) {
     poll(app);
-    let resumed = sync_sketch_aside(app);
     sync_picks(app);
     poll_hooks(app, ctx);
     app.plugin_menu.previewed = preview_commands(app).map(|(id, _, _)| id);
@@ -3426,15 +3320,14 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context) {
     // Redefine Sketch Plane's card sits there too, outside `app.dialog`.
     let mut dock_free = (app.dialog.is_none() || picking(app).is_some()) && app.tree.redefine.is_none();
     for mut dialog in std::mem::take(&mut app.plugin_menu.dialogs) {
-        // An entry that left its dialog out runs unseen and takes no room; dialogs stepped aside
-        // while sketching stay hidden until sketching finishes.
-        if dialog.quiet || dialog.aside_for_sketch {
+        // An entry that left its dialog out runs unseen and takes no room.
+        if dialog.quiet || dialog.sketch_faces.is_some() {
             app.plugin_menu.dialogs.push(dialog);
             continue;
         }
         let id = dialog.id;
         let docked = std::mem::take(&mut dock_free);
-        let (stays, run_it, claim) = show_dialog(app, ctx, &mut dialog, docked, resumed.contains(&id));
+        let (stays, run_it, claim) = show_dialog(app, ctx, &mut dialog, docked);
         if !stays {
             continue;
         }
@@ -3491,28 +3384,45 @@ fn docked_card<'a>(
     let grow_key = window_id.with("label_grow");
     let label_grow = ctx.data(|d| d.get_temp::<f32>(grow_key)).unwrap_or(0.0).min((vp.width() - t.space_24 - t.form_card_width).max(0.0));
     // The card also widens so its dropdowns show their longest choice in full, up to twice a
-    // card (#30979). The dropdowns say each frame how much they lack (or have to spare) at the
-    // width they were drawn; that is added to the growth given then, so the card settles a
-    // frame later and narrows again when the long choices go.
-    let choice_key = window_id.with("choice_grow");
-    let given = ctx.data(|d| d.get_temp::<f32>(choice_key)).unwrap_or(0.0);
+    // card (#30979). The dropdowns say each pass how much they lack (or have to spare) at the
+    // width they were drawn; that is added to all the growth the card had then, so the card
+    // settles a frame later and narrows again when the long choices go. All of it, not the
+    // choices' part alone: a wider card has a wider basis for its label column and asks for less
+    // label growth, and the choices' part then makes up the difference (#32575).
+    let grown_key = window_id.with(CARD_GROWN);
+    let grown = ctx.data(|d| d.get_temp::<f32>(grown_key)).unwrap_or(0.0);
     let shortfall = ctx.data_mut(|d| d.remove_temp::<f32>(ui_kit::Panel::choice_shortfall_key(grow_key)));
     let room = (vp.width() - t.space_24 - t.form_card_width - label_grow).max(0.0);
-    let choice_grow = shortfall.map_or(0.0, |lacking| (given + lacking).clamp(0.0, t.form_card_width.min(room)));
-    if (choice_grow - given).abs() > 0.5 {
-        ctx.request_repaint();
-    }
-    ctx.data_mut(|d| d.insert_temp(choice_key, choice_grow));
+    let choice_grow = shortfall.map_or(0.0, |lacking| (grown + lacking - label_grow).clamp(0.0, t.form_card_width.min(room)));
     let max_width = (docked.x - drag_bounds.left()).max(crate::frame::DIALOG_MIN_W);
+    let width = (t.form_card_width + label_grow + choice_grow).min(max_width);
+    ctx.data_mut(|d| d.insert_temp(grown_key, width - t.form_card_width));
     let panel = ui_kit::Panel::new(title, window_id, anchor, drag_bounds, side, ui_kit::Panel::feature_frame(ctx, app.ui.layout, side))
-        .width((t.form_card_width + label_grow + choice_grow).min(max_width))
+        .width(width)
         .grow_label(grow_key);
     Some((panel, drag_key, moved, docked))
 }
 
+/// Where a docked card keeps how much wider than a plain card it was last drawn.
+const CARD_GROWN: &str = "card_grown";
+
+/// After a docked card is drawn: ask for another frame while its width still changes from frame
+/// to frame. Only the pass that is shown counts: one that egui draws again can have another width.
+fn settle_docked_card(ctx: &egui::Context, window_id: egui::Id) {
+    if ctx.will_discard() {
+        return;
+    }
+    let shown_key = window_id.with("card_grown_shown");
+    let (grown, shown) = ctx.data(|d| (d.get_temp::<f32>(window_id.with(CARD_GROWN)).unwrap_or(0.0), d.get_temp::<f32>(shown_key)));
+    if shown.is_none_or(|shown| (grown - shown).abs() > 0.5) {
+        ctx.data_mut(|d| d.insert_temp(shown_key, grown));
+        ctx.request_repaint();
+    }
+}
+
 /// Draw one dialog. Returns whether it stays open, whether Run was pressed, and a selection field
 /// that asks for the viewport's picks.
-fn show_dialog(app: &mut SolveApp, ctx: &egui::Context, dialog: &mut EntryDialog, docked: bool, resumed_this_frame: bool) -> (bool, bool, Claim) {
+fn show_dialog(app: &mut SolveApp, ctx: &egui::Context, dialog: &mut EntryDialog, docked: bool) -> (bool, bool, Claim) {
     if dialog.session != app.session.uid
         && let Ok(mut validation) = dialog.validation.lock()
     {
@@ -3634,6 +3544,7 @@ fn show_dialog(app: &mut SolveApp, ctx: &egui::Context, dialog: &mut EntryDialog
                     ui_kit::ComputeStatus { text: None, busy: false, applying: running }
                 });
             });
+            settle_docked_card(ctx, window_id);
             // Under the name a built-in tool's docked card goes by.
             if let Some(card) = card {
                 crate::scenario::publish_rect("dialog:outer", card.response.rect);
@@ -3659,8 +3570,7 @@ fn show_dialog(app: &mut SolveApp, ctx: &egui::Context, dialog: &mut EntryDialog
             crate::scenario::publish_handle(handle, at);
         }
     }
-    let escape_from_sketch = resumed_this_frame && app.esc_handled;
-    if closed || (action == ui_kit::Action::Cancel && !escape_from_sketch) {
+    if closed || action == ui_kit::Action::Cancel {
         // A run still computing is stopped: nothing of it is applied.
         if let Some(running) = &dialog.running {
             running.ticket.stop();
