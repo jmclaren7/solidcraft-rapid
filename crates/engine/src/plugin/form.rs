@@ -144,8 +144,7 @@ pub fn form_errors(session: &Session, schema: &Value, params: &Value) -> BTreeMa
     errors
 }
 
-/// Whether `pick` still resolves to existing geometry in `session`.
-pub fn pick_exists(session: &Session, pick: &crate::Sel) -> bool {
+fn pick_exists(session: &Session, pick: &crate::Sel) -> bool {
     use crate::Sel;
     let Ok(state) = session.world_state() else { return false };
     match pick {
